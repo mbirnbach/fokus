@@ -34,7 +34,7 @@ const FLATTEN_TOLERANCE_MM: f64 = 0.02;
 const PX_TO_MM: f64 = 25.4 / 96.0;
 /// Hatch spacing shown for engrave layers that have no settings yet.
 pub const PREVIEW_LINE_INTERVAL_MM: f32 = 0.1;
-/// Time estimate constants, measured on our machine (see `layer_time_s`).
+/// Time estimate constants, measured on our machine (see `line_time_s`, `engrave_time_s`).
 const LINE_TURN_S: f64 = 0.12;
 const PATH_START_S: f64 = 0.2;
 /// Smallest width / height an object can be resized to.
@@ -1109,6 +1109,7 @@ impl Design {
         (extent, lines.len())
     }
 
+    #[cfg(test)]
     /// Expected time for one layer with these settings, in seconds.
     ///
     /// Calibrated on our machine: engraving goes over the full width of every
