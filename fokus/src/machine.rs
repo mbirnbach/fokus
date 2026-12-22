@@ -29,6 +29,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(6);
 /// then), how long to keep trying to open it again, and how often.
 const RECONNECT_FOR: Duration = Duration::from_secs(60);
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
+/// The connection before may need a moment to let go of the port.
+const OPEN_PATIENCE: Duration = Duration::from_secs(1);
 /// When Fokus quits, how long to wait for the worker to get a Stop out.
 const QUIT_PATIENCE: Duration = Duration::from_secs(3);
 /// How often the log looks for changes in the connection and the job.
@@ -166,10 +168,14 @@ impl Machine {
         self.worker = Some(thread::spawn(move || {
             let result = run(open, &shared, &stop, &rx, &repaint);
             let mut s = shared.lock().unwrap();
-            s.conn = match result {
-                Ok(()) => Conn::Disconnected,
-                Err(e) => Conn::Failed(e),
-            };
+            // Told to stop, this connection is history: the state is already
+            // Disconnected, or that of the connection after it.
+            if !stop.load(Ordering::Relaxed) {
+                s.conn = match result {
+                    Ok(()) => Conn::Disconnected,
+                    Err(e) => Conn::Failed(e),
+                };
+            }
             if let Some(job) = s.job.as_mut().filter(|j| j.phase.active()) {
                 // The controller has the whole job and carries on without us.
                 job.phase = JobPhase::Failed(t!("err-connection-lost-job"));
@@ -324,7 +330,15 @@ struct Watch {
 /// the transport so it can be tested against a simulated controller.
 pub(crate) fn run<T: Transport>(open: impl Fn() -> Result<T, String>, shared: &Mutex<Snapshot>, stop: &AtomicBool, rx: &Receiver<Cmd>, repaint: &dyn Fn()) -> Result<(), String> {
     let mut watch = Watch::default();
-    let mut transport = open()?;
+    let since = Instant::now();
+    let mut transport = loop {
+        match open() {
+            Ok(t) => break t,
+            Err(_) if stop.load(Ordering::Relaxed) => return Ok(()),
+            Err(e) if since.elapsed() > OPEN_PATIENCE => return Err(e),
+            Err(_) => thread::sleep(OPEN_PATIENCE / 5),
+        }
+    };
     loop {
         let error = match serve(StatusLink::new(transport, MAGIC_644X), shared, stop, rx, repaint, &mut watch) {
             Ok(()) => return Ok(()),
@@ -555,6 +569,8 @@ mod tests {
         gone: bool,
         /// Time each job chunk takes to go out (flow control).
         chunk_time: Duration,
+        /// The controller takes nothing: its buffer is full and it is paused.
+        full: bool,
     }
 
     #[derive(Clone, Default)]
@@ -566,6 +582,9 @@ mod tests {
             let mut sim = self.0.lock().unwrap();
             if sim.gone {
                 return Err(io::Error::from_raw_os_error(6)); // ENXIO, as seen on macOS
+            }
+            if sim.full {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             if let [0xDA, 0x00, hi, lo] = plain[..] {
                 let addr = u16::from_be_bytes([hi, lo]);
@@ -598,6 +617,16 @@ mod tests {
             }
             sim.received.extend(plain);
             Ok(())
+        }
+
+        fn write_while(&mut self, data: &[u8], go_on: &mut dyn FnMut() -> bool) -> io::Result<bool> {
+            while self.0.lock().unwrap().full {
+                if !go_on() {
+                    return Ok(false);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.write_all(data).map(|_| true)
         }
 
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -786,6 +815,53 @@ mod tests {
             assert!(text.contains(expected), "{expected} missing in:\n{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A machine paused at its panel with a full buffer: the job waits, and
+    /// Stop is noticed at once, not when the controller takes data again.
+    #[test]
+    fn a_controller_that_holds_data_back_neither_kills_the_job_nor_blocks_stop() {
+        let sim = SimHandle::default();
+        let m = machine(&sim);
+        sim.0.lock().unwrap().full = true;
+        m.start_job(big_job(), 1.0, JobKind::Job).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(m.snapshot().job.unwrap().phase, JobPhase::Sending, "still waiting");
+        m.stop_job();
+        // It can't get through either, so the user is told to use the machine.
+        let s = wait_for(&m.shared, |s| s.job.as_ref().is_some_and(|j| j.note.is_some()));
+        let j = s.job.unwrap();
+        assert!(j.phase.active() && j.note == Some(t!("err-stop-not-sent")));
+        // As soon as it takes data again, the Stop goes out.
+        sim.0.lock().unwrap().full = false;
+        let s = wait_for(&m.shared, |s| s.job.as_ref().is_some_and(|j| !j.phase.active()));
+        assert_eq!(s.job.unwrap().phase, JobPhase::Stopped);
+        assert!(sim.0.lock().unwrap().stopped);
+    }
+
+    #[test]
+    fn a_job_goes_on_when_the_controller_takes_data_again() {
+        let sim = SimHandle::default();
+        let m = machine(&sim);
+        sim.0.lock().unwrap().full = true;
+        m.start_job(big_job(), 1.0, JobKind::Job).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        sim.0.lock().unwrap().full = false;
+        let s = wait_for(&m.shared, |s| s.job.as_ref().is_some_and(|j| !j.phase.active()));
+        assert_eq!(s.job.unwrap().phase, JobPhase::Finished);
+    }
+
+    #[test]
+    fn reconnecting_right_away_keeps_the_new_connection() {
+        let sim = SimHandle::default();
+        let mut m = machine(&sim);
+        let s = sim.clone();
+        m.start_worker(None, move || Ok(s.clone()), || {});
+        wait_for(&m.shared, |s| s.conn == Conn::Connected);
+        for _ in 0..40 {
+            assert_eq!(m.snapshot().conn, Conn::Connected, "the old connection's end doesn't show");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

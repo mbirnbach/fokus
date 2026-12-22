@@ -24,6 +24,17 @@ pub trait Transport {
     fn clear_input(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Write job data. The receiver may hold it back for as long as it likes
+    /// (its buffer is full while it burns, or it is paused); meanwhile
+    /// `go_on` is asked again and again. Returns false if it said no: then
+    /// part of `data` may be out.
+    fn write_while(&mut self, data: &[u8], _go_on: &mut dyn FnMut() -> bool) -> io::Result<bool> {
+        self.write_all(data).map(|_| true)
+    }
+    /// Write a command that must not wait behind data still queued here.
+    fn write_urgent(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all(data)
+    }
 }
 
 /// Lets a link borrow a transport instead of owning it.
@@ -36,6 +47,12 @@ impl<T: Transport + ?Sized> Transport for &mut T {
     }
     fn clear_input(&mut self) -> io::Result<()> {
         (**self).clear_input()
+    }
+    fn write_while(&mut self, data: &[u8], go_on: &mut dyn FnMut() -> bool) -> io::Result<bool> {
+        (**self).write_while(data, go_on)
+    }
+    fn write_urgent(&mut self, data: &[u8]) -> io::Result<()> {
+        (**self).write_urgent(data)
     }
 }
 

@@ -25,6 +25,8 @@ const TEAM_ID: &str = "J829HHBMPW";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Not right at start: the window comes first, and the laser may be connecting.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(10);
+/// Enough for a download on a slow line.
+const MAX_TRANSFER: Duration = Duration::from_secs(20 * 60);
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 
 /// The download's name after "fokus-<version>-", like scripts/package.sh names it.
@@ -236,7 +238,12 @@ fn run(install: &Install, status: &Mutex<Status>, installer: &Mutex<Option<PathB
 }
 
 fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    // Without limits, a dead network would leave the updater checking for ever.
     ureq::get(url)
+        .config()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_global(Some(MAX_TRANSFER))
+        .build()
         .header("User-Agent", concat!("Fokus/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())

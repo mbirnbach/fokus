@@ -6,6 +6,7 @@
 //! origin top-left). Controller mm are what the Ruida reports; on our machine
 //! its origin is top-right, so x is mirrored. Screen px = mm * zoom + offset.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, CursorIcon, Event, FontId, Key, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
@@ -205,6 +206,7 @@ pub struct Canvas {
     hovered: Option<usize>,
     /// A locked object the last right click was on (selection left as it was).
     pub menu_target: Option<usize>,
+    drawn: DrawCache,
 }
 
 impl Default for Canvas {
@@ -222,6 +224,7 @@ impl Default for Canvas {
             rotate_hover: false,
             hovered: None,
             menu_target: None,
+            drawn: DrawCache::default(),
         }
     }
 }
@@ -573,7 +576,7 @@ impl Canvas {
                         r.y = c.1 - o.h / 2.0;
                         design.objects[*i] = r;
                     }
-                    design.revision += 1;
+                    design.revision = crate::design::next_revision();
                 }
                 Drag::Nodes { started } => {
                     if d != (0.0, 0.0) {
@@ -1121,7 +1124,7 @@ impl Canvas {
         let pal = theme::p();
         let painter = ui.painter().with_clip_rect(response.rect);
 
-        draw_design(&painter, scene, design, self.zoom, to_screen);
+        draw_design(&painter, scene, design, &mut self.drawn, self.zoom, to_screen);
 
         // The start point (LotusCut's green square) stands for the laser
         // head: the job starts wherever the head physically is, so where the
@@ -1411,7 +1414,7 @@ fn edit_nodes(design: &mut Design, nodes: &[NodeRef], f: impl Fn(&mut SubPath, u
         }
         design.objects[obj].set_path_curves(curves);
     }
-    design.revision += 1;
+    design.revision = crate::design::next_revision();
 }
 
 fn point_in_object(design: &Design, i: usize, p: Pt, tol: f64) -> bool {
@@ -1547,10 +1550,72 @@ fn badge(painter: &egui::Painter, at: Pos2, text: &str, fill: Color32, color: Co
     painter.galley(r.center() - galley.size() / 2.0, galley, color);
 }
 
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+
+    #[test]
+    fn the_drawing_follows_every_change() {
+        let mut d = Design::default();
+        let i = d.add(Object::new(Kind::Rect { radius: 0.0 }, (0.0, 0.0, 10.0, 10.0), [0, 0, 0]));
+        let (mut cache, mut h) = (DrawCache::default(), History::default());
+        let mut same = |d: &Design| {
+            cache.update(d);
+            cache.outlines == d.objects.iter().map(Object::outline).collect::<Vec<_>>()
+        };
+        assert!(same(&d));
+        h.checkpoint(&d);
+        d.translate(&[i], (5.0, 0.0));
+        assert!(same(&d));
+        h.undo(&mut d);
+        assert!(same(&d));
+        h.checkpoint(&d);
+        d.translate(&[i], (0.0, 7.0));
+        assert!(same(&d), "a change after an undo");
+        h.undo(&mut d);
+        h.redo(&mut d);
+        assert!(same(&d));
+        d.mirror(&[i], true);
+        d.remove(&[i]);
+        assert!(same(&d));
+    }
+}
+
 /// Most hatch lines drawn per engrave layer; finer spacing is thinned out.
 const MAX_PREVIEW_LINES: i32 = 400;
 
-fn draw_design(painter: &egui::Painter, scene: &Scene, design: &Design, zoom: f32, to_screen: &impl Fn(Pt) -> Pos2) {
+/// One hatch line on the canvas: its y and the spans it covers, µm.
+type HatchLine = (i32, Vec<(i32, i32)>);
+
+/// What drawing the design needs and only changes with it: working it out
+/// for every frame is too slow for large designs.
+#[derive(Default)]
+struct DrawCache {
+    revision: Option<u64>,
+    /// Per object.
+    outlines: Vec<Vec<Vec<Pt>>>,
+    /// Per layer colour and line spacing in µm (which follows the zoom).
+    hatch: HashMap<([u8; 3], i32), Vec<HatchLine>>,
+}
+
+impl DrawCache {
+    /// Hatchings kept: a few zoom levels.
+    const MAX_HATCH: usize = 24;
+
+    fn update(&mut self, design: &Design) {
+        if self.revision != Some(design.revision) || self.outlines.len() != design.objects.len() {
+            self.revision = Some(design.revision);
+            self.outlines = design.objects.iter().map(Object::outline).collect();
+            self.hatch.clear();
+        }
+        if self.hatch.len() > Self::MAX_HATCH {
+            self.hatch.clear();
+        }
+    }
+}
+
+fn draw_design(painter: &egui::Painter, scene: &Scene, design: &Design, cache: &mut DrawCache, zoom: f32, to_screen: &impl Fn(Pt) -> Pos2) {
+    cache.update(design);
     // Images first, under everything else.
     for o in &design.objects {
         if let Kind::Image { image, look } = &o.kind {
@@ -1566,28 +1631,29 @@ fn draw_design(painter: &egui::Painter, scene: &Scene, design: &Design, zoom: f3
             Ok(Some((_, s))) => s.line_interval_mm,
             _ => PREVIEW_LINE_INTERVAL_MM,
         };
-        let (outlines, shapes) = design.layer_fill_um(layer.color, false);
-        let Some((y0, y1)) = outlines.iter().flatten().fold(None, |acc: Option<(i32, i32)>, p| Some(acc.map_or((p.1, p.1), |(lo, hi)| (lo.min(p.1), hi.max(p.1))))) else {
-            continue;
-        };
-        let mut step = ((interval_mm as f64).max(2.5 / zoom as f64) * 1000.0) as i32;
-        step = step.max((y1 - y0) / MAX_PREVIEW_LINES).max(1);
+        let wanted = (((interval_mm as f64).max(2.5 / zoom as f64) * 1000.0) as i32).max(1);
+        let lines = cache.hatch.entry((layer.color, wanted)).or_insert_with(|| {
+            let (outlines, shapes) = design.layer_fill_um(layer.color, false);
+            let (y0, y1) = outlines.iter().flatten().fold((i32::MAX, i32::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+            let step = wanted.max(y1.saturating_sub(y0) / MAX_PREVIEW_LINES);
+            ruida::fill::scan_shapes(&outlines, &shapes, step).into_iter().map(|l| (l.y, l.spans)).collect()
+        });
         let color = theme::layer_color(li as u8, Some(layer.color)).gamma_multiply(0.55);
-        for line in ruida::fill::scan_shapes(&outlines, &shapes, step) {
-            let y = line.y as f64 / 1000.0;
-            for (a, b) in line.spans {
+        for (y, spans) in lines.iter() {
+            let y = *y as f64 / 1000.0;
+            for &(a, b) in spans {
                 painter.line_segment([to_screen((a as f64 / 1000.0, y)), to_screen((b as f64 / 1000.0, y))], Stroke::new(1.0, color));
             }
         }
     }
-    for o in &design.objects {
+    for (o, outline) in design.objects.iter().zip(&cache.outlines) {
         let li = design.layers.iter().position(|l| l.color == o.color);
         let mut color = theme::layer_color(li.unwrap_or(0) as u8, Some(o.color));
         if li.is_some_and(|l| design.layers[l].action == Action::Skip) {
             color = color.gamma_multiply(0.25);
         }
-        for pl in o.outline() {
-            painter.add(Shape::line(pl.into_iter().map(to_screen).collect(), Stroke::new(1.4, color)));
+        for pl in outline {
+            painter.add(Shape::line(pl.iter().copied().map(to_screen).collect(), Stroke::new(1.4, color)));
         }
     }
 }

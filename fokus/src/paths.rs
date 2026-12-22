@@ -59,6 +59,9 @@ fn rotate_closed(path: &[P], start_at: usize) -> Vec<P> {
 pub fn order(paths: Vec<Vec<P>>, start: P) -> Vec<Vec<P>> {
     let paths: Vec<Vec<P>> = paths.into_iter().filter(|p| p.len() >= 2).collect();
     let depth = depths(&paths);
+    let boxes: Vec<(P, P)> = paths.iter().map(|p| bounds(p)).collect();
+    // No point of a path is nearer than its box.
+    let nearest = |b: &(P, P), p: P| dist2(p, (p.0.clamp(b.0.0, b.1.0), p.1.clamp(b.0.1, b.1.1)));
     let mut remaining: Vec<usize> = (0..paths.len()).collect();
     let mut out = Vec::with_capacity(paths.len());
     let mut pos = start;
@@ -67,6 +70,9 @@ pub fn order(paths: Vec<Vec<P>>, start: P) -> Vec<Vec<P>> {
         let deepest = remaining.iter().map(|&i| depth[i]).max().unwrap();
         let mut best: Option<(i64, usize, usize, bool)> = None; // (distance, slot in remaining, start vertex, reversed)
         for (slot, &i) in remaining.iter().enumerate().filter(|(_, i)| depth[**i] == deepest) {
+            if best.is_some_and(|b| nearest(&boxes[i], pos) >= b.0) {
+                continue;
+            }
             let p = &paths[i];
             let candidates: Vec<(i64, usize, bool)> = if is_closed(p) {
                 (0..p.len() - 1).map(|v| (dist2(pos, p[v]), v, false)).collect()

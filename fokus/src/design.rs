@@ -645,10 +645,17 @@ impl LayerSettings {
 pub struct Design {
     pub objects: Vec<Object>,
     pub layers: Vec<LayerSettings>,
-    /// Bumped on every geometry change, for caches (not saved).
+    /// New on every geometry change, for caches (not saved).
     #[serde(skip)]
     pub revision: u64,
     next_group: u32,
+}
+
+/// A revision never used before. Counting up from the last one isn't enough:
+/// a change after an undo would get the number of the change undone.
+pub fn next_revision() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl Design {
@@ -671,7 +678,7 @@ impl Design {
 
     /// Call after changing objects: refreshes caches and the layer list.
     pub fn touch(&mut self) {
-        self.revision += 1;
+        self.revision = next_revision();
         for o in &self.objects {
             if !self.layers.iter().any(|l| l.color == o.color) {
                 self.layers.push(LayerSettings::new(o.color, o.default_operation()));
@@ -894,7 +901,7 @@ impl Design {
         let n = picked.len();
         let start = if to_front { rest.len() } else { 0 };
         self.objects = if to_front { rest.into_iter().chain(picked).collect() } else { picked.into_iter().chain(rest).collect() };
-        self.revision += 1;
+        self.revision = next_revision();
         (start..start + n).collect()
     }
 
@@ -909,6 +916,23 @@ impl Design {
             o.x = cx + dx * cos - dy * sin - o.w / 2.0;
             o.y = cy + dx * sin + dy * cos - o.h / 2.0;
             o.rotation = (o.rotation + deg).rem_euclid(360.0);
+        }
+        self.touch();
+    }
+
+    /// Mirror the selection as one picture, around its middle.
+    pub fn mirror(&mut self, sel: &[usize], horizontal: bool) {
+        let Some(((x0, y0), (x1, y1))) = self.selection_bounds(sel) else { return };
+        for &i in sel {
+            let o = &mut self.objects[i];
+            if horizontal {
+                o.x = x0 + x1 - o.x - o.w;
+                o.flip_x = !o.flip_x;
+            } else {
+                o.y = y0 + y1 - o.y - o.h;
+                o.flip_y = !o.flip_y;
+            }
+            o.rotation = (-o.rotation).rem_euclid(360.0);
         }
         self.touch();
     }
@@ -929,7 +953,7 @@ impl Design {
             self.objects[i].x += dx;
             self.objects[i].y += dy;
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     /// Scale the selection so its bounds become `to`; `originals` are the
@@ -951,7 +975,7 @@ impl Design {
                 *scale = (old.0 * k(obj.w, o.w), old.1 * k(obj.h, o.h));
             }
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     /// Outlines of one layer in design coordinates.
@@ -959,8 +983,11 @@ impl Design {
         self.objects.iter().filter(|o| o.color == color).flat_map(|o| o.outline()).collect()
     }
 
-    pub fn layer_length_mm(&self, color: [u8; 3]) -> f64 {
-        self.layer_paths(color).iter().map(|pl| pl.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum()
+    /// What drives the time of a layer that follows its lines: their length
+    /// in mm and how many there are.
+    pub fn line_stats(&self, color: [u8; 3]) -> (f64, usize) {
+        let paths = self.layer_paths(color);
+        (paths.iter().map(|pl| pl.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum(), paths.len())
     }
 
     /// A layer's outlines for filling, mapped by `f` (design mm → µm), with
@@ -1094,10 +1121,16 @@ impl Design {
                 Self::engrave_time_s(extent, lines, s.speed)
             }
             Operation::Cut | Operation::Mark => {
-                self.layer_length_mm(color) / s.speed + self.layer_paths(color).len() as f64 * PATH_START_S
+                let (length, paths) = self.line_stats(color);
+                Self::line_time_s(length, paths, s.speed)
             }
         };
         one_pass * s.passes as f64
+    }
+
+    /// Time to follow lines, from [`Self::line_stats`].
+    pub fn line_time_s(length_mm: f64, paths: usize, speed: f64) -> f64 {
+        length_mm / speed + paths as f64 * PATH_START_S
     }
 
     /// Engraving time from [`Self::engrave_stats`] (split out so callers can cache the stats).
@@ -1226,27 +1259,27 @@ impl History {
 
     /// Remember `design` as it is now, before a change.
     pub fn checkpoint(&mut self, design: &Design) {
-        if self.undo.last() == Some(design) {
+        self.redo.clear();
+        if self.undo.last().is_some_and(|d| d.same_content(design)) {
             return;
         }
         self.undo.push(design.clone());
         if self.undo.len() > Self::LIMIT {
             self.undo.remove(0);
         }
-        self.redo.clear();
     }
 
     pub fn undo(&mut self, design: &mut Design) -> bool {
         let Some(prev) = self.undo.pop() else { return false };
         self.redo.push(std::mem::replace(design, prev));
-        design.revision += 1;
+        design.revision = next_revision();
         true
     }
 
     pub fn redo(&mut self, design: &mut Design) -> bool {
         let Some(next) = self.redo.pop() else { return false };
         self.undo.push(std::mem::replace(design, next));
-        design.revision += 1;
+        design.revision = next_revision();
         true
     }
 
@@ -1835,6 +1868,40 @@ mod tests {
         assert_eq!(o, before);
         o.set_text_path(None).unwrap();
         assert!((o.w - w).abs() < 1e-6 && (o.h - h).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mirroring_turns_the_whole_picture_over() {
+        let mut d = design();
+        d.objects[1].rotation = 30.0;
+        let all: Vec<usize> = (0..d.objects.len()).collect();
+        let before: Vec<Vec<Pt>> = d.objects.iter().flat_map(Object::outline).collect();
+        let ((x0, y0), (x1, y1)) = d.bounds().unwrap();
+        for horizontal in [true, false] {
+            let mut m = d.clone();
+            m.mirror(&all, horizontal);
+            for (a, b) in before.iter().flatten().zip(m.objects.iter().flat_map(Object::outline).collect::<Vec<_>>().iter().flatten()) {
+                let want = if horizontal { (x0 + x1 - a.0, a.1) } else { (a.0, y0 + y1 - a.1) };
+                assert!(dist(want, *b) < 1e-6, "{want:?} {b:?}");
+            }
+            m.mirror(&all, horizontal);
+            assert!(m.objects.iter().zip(&d.objects).all(|(a, b)| (a.x - b.x).abs() < 1e-9 && a.flip_x == b.flip_x && (a.rotation - b.rotation).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn a_change_after_an_undo_gets_a_revision_of_its_own() {
+        let mut d = design();
+        let mut h = History::default();
+        h.checkpoint(&d);
+        d.translate(&[0], (1.0, 0.0));
+        let first = d.revision;
+        assert!(h.undo(&mut d));
+        assert_ne!(d.revision, first, "else caches would show the undone change");
+        // Nothing changed since: no second undo step.
+        h.checkpoint(&d);
+        h.checkpoint(&d);
+        assert!(h.undo(&mut d) && !h.can_undo());
     }
 
     #[test]

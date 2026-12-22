@@ -64,11 +64,7 @@ impl Project {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        // Write next to the target first so a failed save never leaves a
-        // half-written project behind.
-        let tmp = path.with_extension("fokus.tmp");
-        std::fs::write(&tmp, self.to_json()).map_err(|e| t!("err-could-not-save", file = path.display().to_string(), error = e.to_string()))?;
-        std::fs::rename(&tmp, path).map_err(|e| t!("err-could-not-save", file = path.display().to_string(), error = e.to_string()))
+        crate::files::write(path, self.to_json().as_bytes()).map_err(|e| t!("err-could-not-save", file = path.display().to_string(), error = e.to_string()))
     }
 
     pub fn load(path: &Path) -> Result<Project, String> {

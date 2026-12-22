@@ -145,8 +145,9 @@ pub struct FokusApp {
     library_selected: usize,
     library_filter: String,
 
-    /// Engraving stats (line width total, line count) per (layer colour,
-    /// line spacing µm, design revision); filling is too slow for every frame.
+    /// What the time estimates need, per (layer colour, line spacing µm or -1
+    /// for lines that are followed, design revision): (total length in mm,
+    /// number of lines). Too slow to work out for every frame.
     length_cache: HashMap<([u8; 3], i32, u64), (f64, usize)>,
     prepare_open: bool,
     /// The test grid dialog, while open.
@@ -282,7 +283,7 @@ impl FokusApp {
         match ext.as_str() {
             "svg" | "dxf" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => {
                 let corner = self.new_corner(snap);
-                self.history.checkpoint(&self.design);
+                let before = self.design.clone();
                 let added = if ext == "svg" {
                     self.design.import_svg(path, corner)
                 } else if ext == "dxf" {
@@ -298,6 +299,7 @@ impl FokusApp {
                 };
                 match added {
                     Ok(new) => {
+                        self.history.checkpoint(&before);
                         self.job = None;
                         self.selection = new;
                         self.canvas.zoom_to(ZoomTarget::Design);
@@ -307,17 +309,28 @@ impl FokusApp {
             }
             "fokus" => self.request(Pending::Open(path.to_path_buf())),
             "rd" if !self.allow_discard() => self.request(Pending::Open(path.to_path_buf())),
-            "rd" => match Job::load(path) {
-                Ok(job) => {
-                    self.job = Some(job);
-                    self.history.checkpoint(&self.design);
-                    self.design = Design::default();
-                    self.selection.clear();
-                    self.canvas.zoom_to(ZoomTarget::Design);
-                }
-                Err(e) => self.file_error = Some(e),
-            },
+            "rd" => self.open_job(path),
             _ => self.file_error = Some(t!("err-unknown-file")),
+        }
+    }
+
+    /// Show a job file. It takes the design's place and is no project: saving
+    /// what is drawn next asks for a name, instead of writing over the project
+    /// that was open.
+    fn open_job(&mut self, path: &Path) {
+        match Job::load(path) {
+            Ok(job) => {
+                self.canvas.finish_text(&mut self.design, &mut self.selection);
+                self.job = Some(job);
+                self.history.checkpoint(&self.design);
+                self.design = Design::default();
+                self.selection.clear();
+                self.project_path = None;
+                self.file_error = None;
+                self.mark_saved();
+                self.canvas.zoom_to(ZoomTarget::Design);
+            }
+            Err(e) => self.file_error = Some(e),
         }
     }
 
@@ -370,10 +383,7 @@ impl FokusApp {
             }
             Pending::Open(path) => {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rd")) {
-                    // A job file replaces the design without being a project.
-                    self.saved = Saved { design: Design::default(), material: self.material.clone(), anchor: self.anchor };
-                    self.design = Design::default();
-                    self.open_file(&path, None);
+                    self.open_job(&path);
                     return;
                 }
                 self.open_project(&path);
@@ -887,7 +897,10 @@ impl FokusApp {
                         let (extent, lines) = *cache.entry(key).or_insert_with(|| design.engrave_stats(l.color, s.line_interval_mm));
                         Design::engrave_time_s(extent, lines, s.speed) * s.passes as f64
                     }
-                    _ => design.layer_time_s(l.color, op, &s),
+                    Operation::Cut | Operation::Mark => {
+                        let (length, paths) = *cache.entry((l.color, -1, design.revision)).or_insert_with(|| design.line_stats(l.color));
+                        Design::line_time_s(length, paths, s.speed) * s.passes as f64
+                    }
                 };
                 Some((op, s, time))
             })
@@ -970,16 +983,7 @@ impl FokusApp {
 
     fn flip(&mut self, horizontal: bool) {
         let sel = self.selection.clone();
-        self.edit(|d, _| {
-            for &i in &sel {
-                let o = &mut d.objects[i];
-                if horizontal {
-                    o.flip_x = !o.flip_x;
-                } else {
-                    o.flip_y = !o.flip_y;
-                }
-            }
-        });
+        self.edit(|d, _| d.mirror(&sel, horizontal));
     }
 
     fn convert_to_path(&mut self) {
@@ -1189,7 +1193,9 @@ impl eframe::App for FokusApp {
         self.watch_ports(ui.ctx(), &snap);
 
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
+        // Not under a dialog: it may be about the objects as they are now.
+        let asking = self.prepare_open || self.test_grid.is_some() || self.fill.is_some() || self.fill_run.is_some() || self.pending.is_some() || self.quit_while_job;
+        if let Some(path) = dropped.filter(|_| !asking) {
             self.open_file(&path, Some(&snap));
         }
         if self.file_error != self.logged_file_error {

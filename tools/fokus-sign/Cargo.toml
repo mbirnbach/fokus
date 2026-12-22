@@ -6,5 +6,5 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 getrandom = "0.3"

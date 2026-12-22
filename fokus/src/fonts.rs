@@ -132,25 +132,25 @@ pub struct Style {
     pub italic: bool,
 }
 
-/// Which styles a family really has: (bold, italic). Asking for one that is
-/// missing gets the nearest face there is, so nothing would change.
+/// Which styles change a family's letters: (bold, italic). A style a font
+/// lacks gets the nearest there is, so nothing would change. Looking at the
+/// letters also covers variable fonts, where one file has every weight.
 pub fn styles(family: &str) -> (bool, bool) {
-    use usvg::fontdb::{Family, Query, Style as Slant, Weight, ID};
     static CACHE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = cache.get(family) {
         return *s;
     }
-    let db = database();
-    let face = |bold: bool, italic: bool| -> Option<ID> {
-        db.query(&Query {
-            families: &[Family::Name(family)],
-            weight: if bold { Weight::BOLD } else { Weight::NORMAL },
-            style: if italic { Slant::Italic } else { Slant::Normal },
-            ..Query::default()
-        })
+    let letters = |bold, italic| {
+        let mut out = Vec::new();
+        let style = Style { family: family.to_string(), bold, italic };
+        if let Ok(tree) = usvg::Tree::from_str(&text_svg(&["Rag"], &style), &svg_options()) {
+            collect_paths(tree.root(), &mut out);
+        }
+        out
     };
-    let s = (face(true, false) != face(false, false), face(false, true) != face(false, false));
+    let plain = letters(false, false);
+    let s = (letters(true, false) != plain, letters(false, true) != plain);
     cache.insert(family.to_string(), s);
     s
 }
@@ -358,18 +358,10 @@ mod tests {
         assert_eq!(e.ink.w, 0.0);
     }
 
-    /// The style buttons are offered exactly when they change the letters.
     #[test]
-    fn styles_are_those_that_change_something() {
-        // Built in as regular and semibold only.
+    fn only_styles_that_change_something_are_offered() {
+        // Built in as regular and semibold, without an italic.
         assert_eq!(styles(DEFAULT_FAMILY), (true, false));
-        for family in families().iter().step_by((families().len() / 25).max(1)) {
-            let look = |bold, italic| layout("Rag", &Style { family: family.clone(), bold, italic }).ok().map(|l| l.outlines);
-            let plain = look(false, false);
-            let (bold, italic) = styles(family);
-            assert!(bold || look(true, false) == plain, "{family}: bold does something");
-            assert!(italic || look(false, true) == plain, "{family}: italic does something");
-        }
     }
 
     #[test]

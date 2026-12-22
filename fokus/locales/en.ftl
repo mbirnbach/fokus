@@ -88,6 +88,7 @@ err-connection-lost = The connection to the laser was lost.
 err-connection-lost-job = Lost the connection to the laser. It still has the whole job and finishes it on its own; check the piece.
 err-could-not-open = Could not open { $file }: { $error }
 err-could-not-read = Could not read { $file }: { $error }
+library-kept = It is kept as { $file }; Fokus starts with the shipped materials.
 err-could-not-save = Could not save { $file }: { $error }
 err-design-empty = The design is empty.
 err-file-empty = The file is empty.

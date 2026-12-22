@@ -88,6 +88,7 @@ err-connection-lost = Die Verbindung zum Laser wurde unterbrochen.
 err-connection-lost-job = Die Verbindung zum Laser ist weg. Er hat den ganzen Auftrag und macht ihn allein fertig; prüfe das Werkstück.
 err-could-not-open = { $file } konnte nicht geöffnet werden: { $error }
 err-could-not-read = { $file } konnte nicht gelesen werden: { $error }
+library-kept = Sie liegt jetzt als { $file } daneben; Fokus beginnt mit den mitgelieferten Materialien.
 err-could-not-save = { $file } konnte nicht gespeichert werden: { $error }
 err-design-empty = Das Design ist leer.
 err-file-empty = Die Datei ist leer.

@@ -8,6 +8,7 @@ mod bezier;
 mod canvas;
 mod design;
 mod dxf;
+mod files;
 mod fonts;
 mod i18n;
 mod icons;

@@ -227,7 +227,15 @@ impl Library {
                     fix_shipped_values(&mut materials);
                     lib.materials = materials;
                 }
-                Err(e) => lib.error = Some(t!("err-could-not-read", file = path.display().to_string(), error = e)),
+                Err(e) => {
+                    // The next save would replace it: put it aside, for its materials.
+                    let kept = path.with_extension("json.broken");
+                    let error = t!("err-could-not-read", file = path.display().to_string(), error = e);
+                    lib.error = Some(match std::fs::rename(&path, &kept) {
+                        Ok(()) => format!("{error} {}", t!("library-kept", file = kept.display().to_string())),
+                        Err(_) => error,
+                    });
+                }
             }
         }
         lib
@@ -250,7 +258,7 @@ impl Library {
             .parent()
             .map(std::fs::create_dir_all)
             .transpose()
-            .and_then(|_| std::fs::write(path, serde_json::to_string_pretty(&self.materials).unwrap()));
+            .and_then(|_| crate::files::write(path, serde_json::to_string_pretty(&self.materials).unwrap().as_bytes()));
         self.error = result.err().map(|e| t!("err-could-not-save", file = path.display().to_string(), error = e.to_string()));
     }
 

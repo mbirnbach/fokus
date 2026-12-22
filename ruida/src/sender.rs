@@ -29,14 +29,16 @@ impl<T: Transport> JobSender<T> {
     }
 
     /// Send a plain (unscrambled) job; `progress` gets (sent, total) bytes
-    /// after each chunk and returns false to abort. Returns whether the
-    /// whole job was sent. After an abort, call [`Self::stop`]: the part
+    /// after each chunk, and also while the controller holds data back, and
+    /// returns false to abort. Returns whether the whole job was sent. After an abort, call [`Self::stop`]: the part
     /// already sent may be running.
     pub fn send_job(&mut self, plain: &[u8], mut progress: impl FnMut(usize, usize) -> bool) -> io::Result<bool> {
         let total = plain.len();
         let mut sent = 0;
         for chunk in chunks(plain) {
-            self.transport.write_all(&scramble(chunk, self.magic))?;
+            if !self.transport.write_while(&scramble(chunk, self.magic), &mut || progress(sent, total))? {
+                return Ok(false);
+            }
             sent += chunk.len();
             if !progress(sent, total) && sent < total {
                 return Ok(false);
@@ -45,8 +47,9 @@ impl<T: Transport> JobSender<T> {
         Ok(true)
     }
 
+    /// Stop, ahead of any job data still waiting to go out.
     pub fn stop(&mut self) -> io::Result<()> {
-        self.command(&STOP)
+        self.transport.write_urgent(&scramble(&STOP, self.magic))
     }
 
     pub fn pause(&mut self) -> io::Result<()> {
