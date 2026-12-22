@@ -78,6 +78,7 @@ icons! {
     Stop => "octagon-x",
     Trash => "trash-2",
     Type => "type",
+    TextCurve => "text-curve",
     TypeOutline => "type-outline",
     Undo => "undo-2",
     Ungroup => "ungroup",

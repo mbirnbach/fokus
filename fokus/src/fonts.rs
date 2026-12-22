@@ -9,6 +9,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 use crate::bezier::{self, SubPath};
 use crate::t;
+use crate::textpath::{self, Extent, TextPath, Track};
 
 /// Font size of the layout, in layout units (an em is this many units).
 pub const EM: f64 = 100.0;
@@ -97,6 +98,23 @@ pub struct Ink {
 pub struct Line {
     pub baseline: f64,
     pub carets: Vec<f64>,
+    /// The baseline of text on a curve.
+    pub track: Option<Track>,
+}
+
+impl Line {
+    /// The point `x` along the line and `height` above its baseline.
+    pub fn point(&self, x: f64, height: f64) -> (f64, f64) {
+        match &self.track {
+            None => (x, self.baseline - height),
+            Some(t) => {
+                let width = self.carets.last().copied().unwrap_or(0.0);
+                let (p, dir) = t.at(t.middle - width / 2.0 + x);
+                let up = textpath::up(dir);
+                (p.0 + up.0 * height, p.1 + up.1 * height)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +132,56 @@ pub struct Style {
     pub italic: bool,
 }
 
+/// Which styles a family really has: (bold, italic). Asking for one that is
+/// missing gets the nearest face there is, so nothing would change.
+pub fn styles(family: &str) -> (bool, bool) {
+    use usvg::fontdb::{Family, Query, Style as Slant, Weight, ID};
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = cache.get(family) {
+        return *s;
+    }
+    let db = database();
+    let face = |bold: bool, italic: bool| -> Option<ID> {
+        db.query(&Query {
+            families: &[Family::Name(family)],
+            weight: if bold { Weight::BOLD } else { Weight::NORMAL },
+            style: if italic { Slant::Italic } else { Slant::Normal },
+            ..Query::default()
+        })
+    };
+    let s = (face(true, false) != face(false, false), face(false, true) != face(false, false));
+    cache.insert(family.to_string(), s);
+    s
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// `style` as SVG attributes.
+fn font_attributes(style: &Style) -> String {
+    format!(
+        r#"font-family="'{}'" font-weight="{}" font-style="{}" font-size="{EM}" xml:space="preserve""#,
+        escape(&style.family.replace('\'', "")),
+        if style.bold { "bold" } else { "normal" },
+        if style.italic { "italic" } else { "normal" },
+    )
+}
+
+/// Every line along its own track.
+fn curved_svg(lines: &[&str], tracks: &[Track], style: &Style) -> String {
+    let font = font_attributes(style);
+    let mut out = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000">"#);
+    for (i, (line, track)) in lines.iter().zip(tracks).enumerate() {
+        out += &format!(
+            r##"<defs><path id="l{i}" d="{}"/></defs><text {font} text-anchor="middle"><textPath href="#l{i}" startOffset="{:.3}">{}</textPath></text>"##,
+            track.svg(),
+            track.middle,
+            escape(line)
+        );
+    }
+    out + "</svg>"
 }
 
 fn text_svg(lines: &[&str], style: &Style) -> String {
@@ -124,12 +190,7 @@ fn text_svg(lines: &[&str], style: &Style) -> String {
         .enumerate()
         .map(|(i, l)| format!(r#"<tspan x="0" y="{}">{}</tspan>"#, EM + i as f64 * EM * LINE_HEIGHT, escape(l)))
         .collect();
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"><text font-family="'{}'" font-weight="{}" font-style="{}" font-size="{EM}" xml:space="preserve">{spans}</text></svg>"#,
-        escape(&style.family.replace('\'', "")),
-        if style.bold { "bold" } else { "normal" },
-        if style.italic { "italic" } else { "normal" },
-    )
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"><text {}>{spans}</text></svg>"#, font_attributes(style))
 }
 
 fn find_text(group: &usvg::Group) -> Option<&usvg::Text> {
@@ -202,8 +263,31 @@ pub fn layout(text: &str, style: &Style) -> Result<Layout, String> {
         Some(((x0, y0), (x1, y1))) => Ink { x0, y0, w: x1 - x0, h: y1 - y0 },
         None => Ink { x0: 0.0, y0: 0.0, w: 0.0, h: 0.0 },
     };
-    let lines = lines.iter().enumerate().map(|(i, l)| Line { baseline: EM + i as f64 * EM * LINE_HEIGHT, carets: carets(l, style) }).collect();
+    let lines = lines.iter().enumerate().map(|(i, l)| Line { baseline: EM + i as f64 * EM * LINE_HEIGHT, carets: carets(l, style), track: None }).collect();
     Ok(Layout { outlines, ink, lines })
+}
+
+/// Lay out `text` along `path`, or straight without one.
+pub fn layout_on(text: &str, style: &Style, path: Option<&TextPath>) -> Result<Layout, String> {
+    let mut l = layout(text, style)?;
+    let Some(path) = path else { return Ok(l) };
+    let widths: Vec<f64> = l.lines.iter().map(|l| l.carets.last().copied().unwrap_or(0.0)).collect();
+    let last = l.lines.last().map_or(EM, |l| l.baseline);
+    let extent = Extent { ascent: (EM - l.ink.y0).max(0.0), descent: (l.ink.y0 + l.ink.h - last).max(0.0) };
+    let extent = if l.outlines.is_empty() { Extent { ascent: EM * 0.7, descent: 0.0 } } else { extent };
+    let tracks = path.tracks(&widths, extent).ok_or_else(|| t!("err-text-circle-small"))?;
+    if !l.outlines.is_empty() {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let tree = usvg::Tree::from_str(&curved_svg(&lines, &tracks, style), &svg_options()).map_err(|_| t!("err-no-font"))?;
+        l.outlines.clear();
+        collect_paths(tree.root(), &mut l.outlines);
+        let ((x0, y0), (x1, y1)) = bezier::bounds(&l.outlines, 0.05).ok_or_else(|| t!("err-no-font"))?;
+        l.ink = Ink { x0, y0, w: x1 - x0, h: y1 - y0 };
+    }
+    for (line, track) in l.lines.iter_mut().zip(tracks) {
+        line.track = Some(track);
+    }
+    Ok(l)
 }
 
 // ---------------------------------------------------------------- previews
@@ -272,6 +356,51 @@ mod tests {
         let e = layout("", &inter()).unwrap();
         assert!(e.outlines.is_empty());
         assert_eq!(e.ink.w, 0.0);
+    }
+
+    /// The style buttons are offered exactly when they change the letters.
+    #[test]
+    fn styles_are_those_that_change_something() {
+        // Built in as regular and semibold only.
+        assert_eq!(styles(DEFAULT_FAMILY), (true, false));
+        for family in families().iter().step_by((families().len() / 25).max(1)) {
+            let look = |bold, italic| layout("Rag", &Style { family: family.clone(), bold, italic }).ok().map(|l| l.outlines);
+            let plain = look(false, false);
+            let (bold, italic) = styles(family);
+            assert!(bold || look(true, false) == plain, "{family}: bold does something");
+            assert!(italic || look(false, true) == plain, "{family}: italic does something");
+        }
+    }
+
+    #[test]
+    fn letters_follow_a_circle() {
+        use crate::textpath::Shape;
+        let r = 400.0;
+        for (inner, at) in [(false, 0.0), (true, 0.0), (true, 0.5), (false, 0.3)] {
+            let path = TextPath { shape: Shape::Circle { r }, inner, at, gap: 10.0, flip: false };
+            let l = layout_on("Jürgen & Anna", &inter(), Some(&path)).unwrap();
+            // As many letters as in straight text, all on the right side of the circle.
+            assert_eq!(l.outlines.len(), layout("Jürgen & Anna", &inter()).unwrap().outlines.len());
+            let far: Vec<f64> = bezier::flatten_all(&l.outlines, 0.05).concat().iter().map(|p| p.0.hypot(p.1)).collect();
+            let (lo, hi) = far.iter().fold((f64::MAX, 0.0f64), |(a, b), &d| (a.min(d), b.max(d)));
+            if inner { assert!(hi < r - 5.0 && hi > r - 20.0, "{hi}") } else { assert!(lo > r + 5.0 && lo < r + 20.0, "{lo}") }
+        }
+    }
+
+    #[test]
+    fn carets_sit_between_the_letters_on_a_curve() {
+        use crate::textpath::Shape;
+        let path = TextPath { shape: Shape::Circle { r: 300.0 }, inner: false, at: 0.0, gap: 0.0, flip: false };
+        let l = layout_on("lll", &inter(), Some(&path)).unwrap();
+        let line = &l.lines[0];
+        // Every letter lies between its two carets, seen from the centre.
+        let angle = |p: (f64, f64)| p.0.atan2(-p.1);
+        for (i, o) in l.outlines.iter().enumerate() {
+            let ((x0, y0), (x1, y1)) = bezier::bounds(std::slice::from_ref(o), 0.05).unwrap();
+            let a = angle(((x0 + x1) / 2.0, (y0 + y1) / 2.0));
+            let (from, to) = (angle(line.point(line.carets[i], 30.0)), angle(line.point(line.carets[i + 1], 30.0)));
+            assert!(from < a && a < to, "letter {i}: {from} {a} {to}");
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::materials::{Material, Operation};
 use crate::raster::{ImageData, ImageLook};
 use crate::t;
 use crate::textedit::{self, Caret};
+use crate::textpath::TextPath;
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,12 +165,20 @@ enum Drag {
     TextSelect,
 }
 
+/// A layout and what it was made from.
+struct TextLayout {
+    text: String,
+    style: fonts::Style,
+    path: Option<TextPath>,
+    layout: fonts::Layout,
+}
+
 /// Text being typed or edited on the canvas.
 struct TextSession {
     obj: usize,
     caret: Caret,
-    /// Layout of the current text and style, for caret positions.
-    layout: Option<(String, fonts::Style, fonts::Layout)>,
+    /// Layout of the current text, for caret positions.
+    layout: Option<TextLayout>,
     /// When the caret last moved (it blinks from then on).
     moved: Instant,
     /// Take the keyboard on the next frame.
@@ -457,6 +466,10 @@ impl Canvas {
                     _ => {}
                 }
             }
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) || response.drag_started() {
+            self.menu_target = None;
         }
 
         // ---- drag start
@@ -954,12 +967,12 @@ impl Canvas {
     fn text_layout(&mut self, design: &Design) -> Option<(fonts::Layout, Object)> {
         let s = self.text.as_mut()?;
         let o = design.objects.get(s.obj)?;
-        let Kind::Text { text, style, .. } = &o.kind else { return None };
+        let Kind::Text { text, style, path, .. } = &o.kind else { return None };
         let fs = style.fonts();
-        if !s.layout.as_ref().is_some_and(|(t, st, _)| t == text && *st == fs) {
-            s.layout = fonts::layout(text, &fs).ok().map(|l| (text.clone(), fs, l));
+        if !s.layout.as_ref().is_some_and(|l| l.text == *text && l.style == fs && l.path == *path) {
+            s.layout = fonts::layout_on(text, &fs, path.as_ref()).ok().map(|layout| TextLayout { text: text.clone(), style: fs, path: path.clone(), layout });
         }
-        s.layout.as_ref().map(|(_, _, l)| (l.clone(), o.clone()))
+        s.layout.as_ref().map(|l| (l.layout.clone(), o.clone()))
     }
 
     /// Put the caret at the character nearest `mm` (design mm).
@@ -968,6 +981,14 @@ impl Canvas {
         let Kind::Text { text, ink, scale, .. } = &o.kind else { return };
         let (lx, ly) = o.to_local(mm);
         let (ux, uy) = (lx / scale.0.max(1e-9) + ink.x0, ly / scale.1.max(1e-9) + ink.y0);
+        // On a curve, the caret place nearest to the point.
+        let on_curve = layout
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.track.is_some())
+            .flat_map(|(i, l)| l.carets.iter().enumerate().map(move |(c, &x)| (i, c, bezier::dist(l.point(x, fonts::EM * 0.35), (ux, uy)))))
+            .min_by(|a, b| a.2.total_cmp(&b.2));
         let line = layout
             .lines
             .iter()
@@ -975,6 +996,7 @@ impl Canvas {
             .min_by(|a, b| (a.1.baseline - fonts::EM * 0.35 - uy).abs().total_cmp(&(b.1.baseline - fonts::EM * 0.35 - uy).abs()))
             .map_or(0, |(i, _)| i);
         let col = layout.lines.get(line).map_or(0, |l| l.carets.iter().enumerate().min_by(|a, b| (a.1 - ux).abs().total_cmp(&(b.1 - ux).abs())).map_or(0, |(i, _)| i));
+        let (line, col) = on_curve.map_or((line, col), |(l, c, _)| (l, c));
         if let Some(s) = self.text.as_mut() {
             s.caret.move_to(textedit::index(text, line, col), extend);
             s.moved = Instant::now();
@@ -984,7 +1006,7 @@ impl Canvas {
 
     fn select_word(&mut self) {
         let Some(s) = self.text.as_mut() else { return };
-        let Some((text, _, _)) = &s.layout else { return };
+        let Some(TextLayout { text, .. }) = &s.layout else { return };
         let i = s.caret.cursor;
         s.caret = Caret { anchor: textedit::word_boundary(text, i, false), cursor: textedit::word_boundary(text, i, true) };
     }
@@ -1112,6 +1134,14 @@ impl Canvas {
             let sq = Rect::from_center_size(c, Vec2::splat(10.0));
             painter.rect_filled(sq, 2.0, pal.ok);
             painter.rect_stroke(sq, 2.0, Stroke::new(1.5, pal.panel), StrokeKind::Outside);
+        }
+
+        // The line a selected text follows.
+        if let [i] = selection[..] {
+            if let Some(guide) = design.objects.get(i).and_then(Object::text_guide) {
+                let pts: Vec<Pos2> = guide.into_iter().map(to_screen).collect();
+                painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0, pal.accent.gamma_multiply(0.6)), 5.0, 4.0));
+            }
         }
 
         // A small lock on locked objects.
@@ -1278,9 +1308,9 @@ impl Canvas {
         let pal = theme::p();
         let Some((layout, o)) = self.text_layout(design) else { return };
         let Some(s) = &self.text else { return };
-        let Kind::Text { text, ink, scale, .. } = &o.kind else { return };
-        let screen = |ux: f64, uy: f64| to_screen(o.to_world(((ux - ink.x0) * scale.0, (uy - ink.y0) * scale.1)));
-        let (top, bottom) = (-fonts::EM * 0.95, fonts::EM * 0.25);
+        let Kind::Text { text, .. } = &o.kind else { return };
+        let screen = |line: &fonts::Line, x: f64, height: f64| to_screen(o.layout_point(line.point(x, height)));
+        let (top, bottom) = (fonts::EM * 0.95, -fonts::EM * 0.25);
         // The box being edited.
         let ((x0, y0), (x1, y1)) = o.bounds();
         let r = Rect::from_two_pos(to_screen((x0, y0)), to_screen((x1, y1))).expand(4.0);
@@ -1296,8 +1326,13 @@ impl Canvas {
                     continue;
                 }
                 let (xa, xb) = (line.carets[from - start], line.carets[(to - start).min(len)] + if b > start + len { fonts::EM * 0.25 } else { 0.0 });
-                let quad = vec![screen(xa, line.baseline + top), screen(xb, line.baseline + top), screen(xb, line.baseline + bottom), screen(xa, line.baseline + bottom)];
-                painter.add(Shape::convex_polygon(quad, pal.accent.gamma_multiply(0.22), Stroke::NONE));
+                // In short pieces on a curve, so the marking bends with it.
+                let n = if line.track.is_some() { ((xb - xa) / (fonts::EM * 0.2)).ceil().max(1.0) as usize } else { 1 };
+                let x = |k: usize| xa + (xb - xa) * k as f64 / n as f64;
+                for k in 0..n {
+                    let quad = vec![screen(line, x(k), top), screen(line, x(k + 1), top), screen(line, x(k + 1), bottom), screen(line, x(k), bottom)];
+                    painter.add(Shape::convex_polygon(quad, pal.accent.gamma_multiply(0.22), Stroke::NONE));
+                }
             }
         }
         // Caret, blinking.
@@ -1306,7 +1341,7 @@ impl Canvas {
             let (line, col) = textedit::line_col(text, s.caret.cursor);
             if let Some(l) = layout.lines.get(line) {
                 let x = l.carets.get(col).copied().unwrap_or(0.0);
-                painter.line_segment([screen(x, l.baseline + top), screen(x, l.baseline + bottom)], Stroke::new(1.6, pal.accent));
+                painter.line_segment([screen(l, x, top), screen(l, x, bottom)], Stroke::new(1.6, pal.accent));
             }
         }
     }

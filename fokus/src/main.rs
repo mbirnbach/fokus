@@ -23,6 +23,7 @@ mod raster;
 mod settings;
 mod testgrid;
 mod textedit;
+mod textpath;
 mod theme;
 mod update;
 mod widgets;

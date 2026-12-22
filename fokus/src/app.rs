@@ -24,6 +24,7 @@ use crate::raster::{ImageLook, ImageMode};
 use crate::logfile;
 use crate::{logln, t};
 use crate::testgrid;
+use crate::textpath::{Shape as TextShape, TextPath};
 use crate::update::{Status as UpdateStatus, Updater};
 use crate::theme::{self, Weight};
 use crate::widgets::{self, Btn};
@@ -1610,6 +1611,12 @@ impl FokusApp {
             if widgets::icon_button(ui, Icon::RotateCw, t!("rotate-90")).clicked() {
                 self.rotate_selection(90.0);
             }
+            if let Some(plan) = self.text_on_shape().filter(|_| sel.len() > 1 && self.canvas.menu_target.is_none()) {
+                if widgets::icon_button(ui, Icon::TextCurve, t!("text-on-shape")).clicked() {
+                    self.put_text_on_shape(plan);
+                    return;
+                }
+            }
             if sel.len() > 1 {
                 widgets::vdivider(ui);
                 let aligns: [(Icon, String, fn((f64, f64, f64, f64), (f64, f64, f64, f64)) -> (f64, f64)); 6] = [
@@ -1687,11 +1694,7 @@ impl FokusApp {
                 if text_controls(ui, &mut style, &mut size, &mut self.font_filter) {
                     self.history.checkpoint(&self.design);
                     if (size - before_size).abs() > 1e-6 {
-                        // Scale around the top-left corner.
-                        let o = self.design.objects[i].clone();
-                        let k = size / before_size.max(1e-9);
-                        let from = ((o.x, o.y), (o.x + o.w, o.y + o.h));
-                        self.design.resize(&[(i, o.clone())], from, ((o.x, o.y), (o.x + o.w * k, o.y + o.h * k)));
+                        let _ = self.design.objects[i].set_text_size(size);
                     }
                     let _ = self.design.objects[i].set_text(&text, style.clone());
                     self.design.touch();
@@ -1699,6 +1702,7 @@ impl FokusApp {
                     self.text_style = style;
                     self.text_size = size;
                 }
+                self.text_path_button(ui, i);
                 if widgets::icon_button(ui, Icon::TypeOutline, t!("convert-to-path-hint")).clicked() {
                     self.canvas.finish_text(&mut self.design, &mut self.selection);
                     self.convert_to_path();
@@ -1717,6 +1721,157 @@ impl FokusApp {
             }
             _ => {}
         }
+    }
+
+    /// The button for text on a circle or curve, with its settings in a popup.
+    fn text_path_button(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Kind::Text { path, scale, .. } = self.design.objects[i].kind.clone() else { return };
+        let button = widgets::icon_toggle(ui, Icon::TextCurve, path.is_some(), t!("text-path"));
+        // Fields are dragged and typed in, so clicks inside keep it open.
+        egui::Popup::from_toggle_button_response(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside).width(330.0).show(|ui| {
+            let mm = scale.1.max(1e-9);
+            let mut new = path.clone();
+            // An edit begins (take an undo step), for fields that are dragged.
+            let mut started = false;
+            let mut jumped = false;
+            #[derive(Clone, Copy, PartialEq)]
+            enum Way {
+                Straight,
+                Circle,
+                Curve,
+            }
+            let way = match &path {
+                None => Way::Straight,
+                Some(TextPath { shape: TextShape::Circle { .. }, .. }) => Way::Circle,
+                Some(_) => Way::Curve,
+            };
+            let mut pick = way;
+            // "Curve" is there once the text has one: it comes from a shape.
+            let mut ways = vec![(Way::Straight, t!("text-path-straight")), (Way::Circle, t!("text-path-circle"))];
+            if way == Way::Curve {
+                ways.push((Way::Curve, t!("text-path-curve")));
+            }
+            widgets::segmented(ui, &mut pick, &ways);
+            if pick != way {
+                started = true;
+                new = match (pick, &path) {
+                    // From a curve to a circle: straighten first, then bend.
+                    (Way::Circle, _) => {
+                        let mut o = self.design.objects[i].clone();
+                        let _ = o.set_text_path(None);
+                        Some(o.first_circle())
+                    }
+                    _ => None,
+                };
+            }
+            ui.add_space(8.0);
+            if let Some(p) = new.as_mut() {
+                let closed = p.shape.closed();
+                egui::Grid::new("text-path").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    let mut field = |ui: &mut egui::Ui, value: egui::DragValue| {
+                        let r = ui.add_sized([96.0, 26.0], value);
+                        started |= r.drag_started() || r.gained_focus();
+                        r.changed()
+                    };
+                    if let TextShape::Circle { r } = &mut p.shape {
+                        widgets::field_label(ui, &t!("text-path-diameter"));
+                        let mut d = *r * mm * 2.0;
+                        if field(ui, egui::DragValue::new(&mut d).speed(0.5).max_decimals(1).suffix(" mm").range(2.0..=5000.0)) {
+                            *r = d / 2.0 / mm;
+                        }
+                        ui.end_row();
+                    }
+                    widgets::field_label(ui, &t!("text-path-side"));
+                    let sides = if closed { [(false, t!("text-path-outside")), (true, t!("text-path-inside"))] } else { [(false, t!("text-path-above")), (true, t!("text-path-below"))] };
+                    ui.allocate_ui(Vec2::new(190.0, 32.0), |ui| widgets::segmented(ui, &mut p.inner, &sides));
+                    ui.end_row();
+                    widgets::field_label(ui, &t!("text-path-position"));
+                    if matches!(p.shape, TextShape::Circle { .. }) {
+                        // Degrees from the top, clockwise.
+                        let mut deg = p.at.rem_euclid(1.0) * 360.0;
+                        if deg > 180.0 {
+                            deg -= 360.0;
+                        }
+                        ui.horizontal(|ui| {
+                            if field(ui, egui::DragValue::new(&mut deg).speed(1.0).max_decimals(1).suffix("°").range(-180.0..=180.0)) {
+                                p.at = (deg / 360.0).rem_euclid(1.0);
+                            }
+                            for (label, at) in [(t!("text-path-top"), 0.0), (t!("text-path-bottom"), 0.5)] {
+                                if Btn::new(label).height(26.0).show(ui).clicked() {
+                                    p.at = at;
+                                    jumped = true;
+                                }
+                            }
+                        });
+                    } else {
+                        let mut percent = p.at * 100.0;
+                        if field(ui, egui::DragValue::new(&mut percent).speed(0.5).max_decimals(1).suffix(" %").range(0.0..=100.0)) {
+                            p.at = percent / 100.0;
+                        }
+                    }
+                    ui.end_row();
+                    widgets::field_label(ui, &t!("text-path-gap"));
+                    let mut gap = p.gap * mm;
+                    if field(ui, egui::DragValue::new(&mut gap).speed(0.1).max_decimals(1).suffix(" mm").range(-100.0..=100.0)) {
+                        p.gap = gap / mm;
+                    }
+                    ui.end_row();
+                    widgets::field_label(ui, &t!("text-path-flip"));
+                    ui.checkbox(&mut p.flip, "").on_hover_text(t!("text-path-flip-hint"));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+            }
+            ui.label(RichText::new(t!("text-path-hint")).color(theme::p().muted).size(12.0));
+            // Clicks are an edit of their own; fields took their step when it began.
+            let clicked = match (&path, &new) {
+                (Some(a), Some(b)) => a.inner != b.inner || a.flip != b.flip,
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if started || jumped || clicked {
+                self.history.checkpoint(&self.design);
+            }
+            if new != path {
+                self.file_error = self.design.objects[i].set_text_path(new).err();
+                self.design.touch();
+            }
+        });
+    }
+
+    /// A text and the shape it could be put on: a locked shape that was
+    /// right-clicked, or one selected together with the text.
+    fn text_on_shape(&self) -> Option<(usize, usize)> {
+        let d = &self.design;
+        let text = |i: &usize| matches!(d.objects[*i].kind, Kind::Text { .. });
+        let line = |i: &usize| !matches!(d.objects[*i].kind, Kind::Text { .. } | Kind::Image { .. });
+        let mut texts = self.selection.iter().copied().filter(text);
+        let (Some(t), None) = (texts.next(), texts.next()) else { return None };
+        if let Some(s) = self.canvas.menu_target.filter(|&s| s < d.objects.len()) {
+            return line(&s).then_some((t, s));
+        }
+        // Of several shapes (a drawing), the one nearest to the text.
+        let ((x0, y0), (x1, y1)) = d.objects[t].bounds();
+        let middle = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let away = |i: usize| d.objects[i].curves().iter().filter_map(|c| c.nearest(middle)).map(|n| n.2).fold(f64::MAX, f64::min);
+        self.selection.iter().copied().filter(line).min_by(|&a, &b| away(a).total_cmp(&away(b))).map(|s| (t, s))
+    }
+
+    /// Put the text on the shape; the text is selected afterwards.
+    fn put_text_on_shape(&mut self, (text, shape): (usize, usize)) {
+        self.canvas.finish_text(&mut self.design, &mut self.selection);
+        if text >= self.design.objects.len() || shape >= self.design.objects.len() {
+            return;
+        }
+        let onto = self.design.objects[shape].clone();
+        self.history.checkpoint(&self.design);
+        match self.design.objects[text].put_text_on(&onto) {
+            Ok(()) => {
+                self.file_error = None;
+                self.selection = vec![text];
+            }
+            Err(e) => self.file_error = Some(e),
+        }
+        self.design.touch();
     }
 
     /// Right-click menu on the canvas.
@@ -1749,6 +1904,13 @@ impl FokusApp {
                 self.canvas.menu_target = None;
                 ui.close();
                 return;
+            }
+            if let Some(plan) = self.text_on_shape() {
+                if widgets::menu_item(ui, Some(Icon::TextCurve), &t!("text-on-shape"), "").clicked() {
+                    self.put_text_on_shape(plan);
+                    ui.close();
+                    return;
+                }
             }
             if let Some(plan) = self.fill_plan() {
                 if widgets::menu_item(ui, Some(Icon::Grid), &t!("fill-with-selection"), "").clicked() {
@@ -1815,6 +1977,13 @@ impl FokusApp {
             self.edit(|d, _| d.set_locked(&sel, true));
         }
         if self.canvas.menu_target.is_none() {
+            if let Some(plan) = self.text_on_shape() {
+                if widgets::menu_item(ui, Some(Icon::TextCurve), &t!("text-on-shape"), "").clicked() {
+                    self.put_text_on_shape(plan);
+                    ui.close();
+                    return;
+                }
+            }
             if let Some(plan) = self.fill_plan() {
                 if widgets::menu_item(ui, Some(Icon::Grid), &t!("fill-with-selection"), "").clicked() {
                     self.fill = Some(FillDialog::new(plan));
@@ -1909,13 +2078,14 @@ fn text_controls(ui: &mut egui::Ui, style: &mut TextStyle, size: &mut f64, filte
     widgets::field_label(ui, &t!("text-size"));
     let r = ui.add_sized([70.0, 26.0], egui::DragValue::new(size).speed(0.1).max_decimals(1).suffix(" mm").range(1.0..=500.0));
     changed |= r.changed();
-    if widgets::icon_toggle(ui, Icon::Bold, style.bold, t!("bold")).clicked() {
-        style.bold = !style.bold;
-        changed = true;
-    }
-    if widgets::icon_toggle(ui, Icon::Italic, style.italic, t!("italic")).clicked() {
-        style.italic = !style.italic;
-        changed = true;
+    // Only styles the font has. The choice is kept, for the next font that has it.
+    let (has_bold, has_italic) = fonts::styles(&style.family);
+    for (icon, has, on, tip, missing) in [(Icon::Bold, has_bold, &mut style.bold, t!("bold"), t!("bold-missing")), (Icon::Italic, has_italic, &mut style.italic, t!("italic"), t!("italic-missing"))] {
+        let button = ui.add_enabled_ui(has, |ui| widgets::icon_toggle(ui, icon, *on && has, tip)).inner.on_disabled_hover_text(missing);
+        if button.clicked() {
+            *on = !*on;
+            changed = true;
+        }
     }
     changed
 }

@@ -24,6 +24,7 @@ use crate::materials::{Material, OpSettings, Operation};
 use crate::paths;
 use crate::raster::{self, ImageData, ImageLook, ImageMode};
 use crate::t;
+use crate::textpath::{Shape as TextShape, TextPath};
 
 pub type Pt = (f64, f64);
 pub type Bounds = (Pt, Pt);
@@ -40,6 +41,8 @@ const PATH_START_S: f64 = 0.2;
 pub const MIN_SIZE: f64 = 0.1;
 /// Font size of new text (one em), mm.
 pub const DEFAULT_TEXT_SIZE: f64 = 12.0;
+/// Distance between text and the shape it is put on, mm.
+const TEXT_GAP_MM: f64 = 2.0;
 /// Speed of the Frame move around the design (mm/s, laser off).
 pub const FRAME_SPEED: f64 = 100.0;
 /// Dot size of Photo layers whose settings give no line spacing, mm (254 dpi).
@@ -85,7 +88,16 @@ pub enum Kind {
     Path { subpaths: Vec<SubPath>, filled: bool, even_odd: bool },
     /// Text as outlines, normalised to 0..1 of the object's box. `ink` is
     /// the outlines' box in layout units, `scale` mm per layout unit (x, y).
-    Text { text: String, style: TextStyle, outlines: Vec<SubPath>, ink: Ink, scale: (f64, f64) },
+    /// With `path` the text follows a circle or curve.
+    Text {
+        text: String,
+        style: TextStyle,
+        outlines: Vec<SubPath>,
+        ink: Ink,
+        scale: (f64, f64),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<TextPath>,
+    },
     /// A bitmap stretched over the object's box; engraved as dots.
     Image { image: ImageData, look: ImageLook },
 }
@@ -120,6 +132,8 @@ enum KindFile {
         ink: Option<Ink>,
         #[serde(default)]
         scale: Option<(f64, f64)>,
+        #[serde(default)]
+        path: Option<TextPath>,
     },
     Image {
         image: ImageData,
@@ -154,10 +168,10 @@ impl From<KindFile> for Kind {
                 subpaths.extend(polylines.iter().map(|pl| SubPath::polyline(pl)));
                 Kind::Path { subpaths, filled, even_odd }
             }
-            KindFile::Text { text, style, font, bold, outlines, ink, scale } => {
+            KindFile::Text { text, style, font, bold, outlines, ink, scale, path } => {
                 let style = style.unwrap_or_else(|| TextStyle { family: fonts::legacy_family(font.as_deref().unwrap_or("Sans")), bold, italic: false });
                 // Old files have no layout box: recompute it below (`Object::fix_text`).
-                Kind::Text { text, style, outlines: outlines.curves(), ink: ink.unwrap_or_default(), scale: scale.unwrap_or((0.0, 0.0)) }
+                Kind::Text { text, style, outlines: outlines.curves(), ink: ink.unwrap_or_default(), scale: scale.unwrap_or((0.0, 0.0)), path }
             }
             KindFile::Image { image, look } => Kind::Image { image, look },
         }
@@ -207,7 +221,7 @@ impl Object {
     /// (one em) in mm.
     pub fn text(text: &str, style: TextStyle, origin: Pt, size: f64, color: [u8; 3]) -> Result<Self, String> {
         let s = size / fonts::EM;
-        let empty = Kind::Text { text: String::new(), style: style.clone(), outlines: Vec::new(), ink: Ink::default(), scale: (s, s) };
+        let empty = Kind::Text { text: String::new(), style: style.clone(), outlines: Vec::new(), ink: Ink::default(), scale: (s, s), path: None };
         // An empty layout has its box at the layout origin (top of the first line).
         let mut o = Object::new(empty, (origin.0, origin.1 - fonts::EM * s, 0.0, 0.0), color);
         o.set_text(text, style)?;
@@ -215,23 +229,133 @@ impl Object {
     }
 
     /// Change a text object's content or style. The letters keep their size
-    /// and the start of the first line stays where it is.
+    /// and the start of the first line (the curve, for text on one) stays
+    /// where it is.
     pub fn set_text(&mut self, text: &str, style: TextStyle) -> Result<(), String> {
         self.fix_text();
-        let Kind::Text { ink, scale: (sx, sy), .. } = self.kind else { return Err("not a text object".into()) };
-        let layout = fonts::layout(text, &style.fonts())?;
-        // Where the layout origin is now, in the box and on the bed.
-        let local_origin = |ink: &Ink| (-ink.x0 * sx, -ink.y0 * sy);
-        let before = self.to_world(local_origin(&ink));
-        let (w, h) = (layout.ink.w * sx, layout.ink.h * sy);
+        let Kind::Text { scale, path, .. } = &self.kind else { return Err("not a text object".into()) };
+        let (scale, path) = (*scale, path.clone());
+        self.relayout(text, style, scale, path, self.layout_point((0.0, 0.0)))
+    }
+
+    /// A point of the text's layout (layout units) on the bed.
+    pub fn layout_point(&self, (x, y): Pt) -> Pt {
+        let Kind::Text { ink, scale, .. } = &self.kind else { return (self.x, self.y) };
+        self.to_world(((x - ink.x0) * scale.0, (y - ink.y0) * scale.1))
+    }
+
+    /// Lay the text out again with its layout origin at `origin` on the bed.
+    /// On an error the object stays as it was.
+    fn relayout(&mut self, text: &str, style: TextStyle, scale: (f64, f64), path: Option<TextPath>, origin: Pt) -> Result<(), String> {
+        let layout = fonts::layout_on(text, &style.fonts(), path.as_ref())?;
         let (outlines, _) = normalise(layout.outlines);
-        self.w = w;
-        self.h = h;
-        self.kind = Kind::Text { text: text.to_string(), style, outlines, ink: layout.ink, scale: (sx, sy) };
-        let after = self.to_world(local_origin(&layout.ink));
-        self.x += before.0 - after.0;
-        self.y += before.1 - after.1;
+        self.w = layout.ink.w * scale.0;
+        self.h = layout.ink.h * scale.1;
+        self.kind = Kind::Text { text: text.to_string(), style, outlines, ink: layout.ink, scale, path };
+        let now = self.layout_point((0.0, 0.0));
+        self.x += origin.0 - now.0;
+        self.y += origin.1 - now.1;
         Ok(())
+    }
+
+    /// Change the letters' size (one em, mm). A curve keeps its own size and
+    /// place; straight text grows from its top-left corner.
+    pub fn set_text_size(&mut self, size: f64) -> Result<(), String> {
+        self.fix_text();
+        let Kind::Text { text, style, scale, path, .. } = self.kind.clone() else { return Err("not a text object".into()) };
+        let k = size / (scale.1 * fonts::EM).max(1e-9);
+        let corner = self.to_world((0.0, 0.0));
+        let curved = path.is_some();
+        let path = path.map(|mut p| {
+            p.rescale(k);
+            p
+        });
+        self.relayout(&text, style, (scale.0 * k, scale.1 * k), path, self.layout_point((0.0, 0.0)))?;
+        if !curved {
+            let now = self.to_world((0.0, 0.0));
+            self.x += corner.0 - now.0;
+            self.y += corner.1 - now.1;
+        }
+        Ok(())
+    }
+
+    /// Set, change or remove the curve the text follows. A new circle bends
+    /// the text where it is; a changed one keeps its centre; without a curve
+    /// the text goes straight around the middle of where it was.
+    pub fn set_text_path(&mut self, path: Option<TextPath>) -> Result<(), String> {
+        self.fix_text();
+        let Kind::Text { text, style, scale, path: old, .. } = self.kind.clone() else { return Err("not a text object".into()) };
+        if path.is_some() == old.is_some() {
+            return self.relayout(&text, style, scale, path, self.layout_point((0.0, 0.0)));
+        }
+        if let Some(TextPath { shape: TextShape::Circle { r }, .. }) = path {
+            let Kind::Text { ink, .. } = &self.kind else { unreachable!() };
+            let centre = self.layout_point((ink.x0 + ink.w / 2.0, ink.y0 + ink.h + r));
+            return self.relayout(&text, style, scale, path, centre);
+        }
+        let middle = self.to_world((self.w / 2.0, self.h / 2.0));
+        self.relayout(&text, style, scale, path, (0.0, 0.0))?;
+        let now = self.to_world((self.w / 2.0, self.h / 2.0));
+        self.x += middle.0 - now.0;
+        self.y += middle.1 - now.1;
+        Ok(())
+    }
+
+    /// The circle a straight text is bent onto at first: the text covers a
+    /// third of it.
+    pub fn first_circle(&self) -> TextPath {
+        let r = match &self.kind {
+            Kind::Text { ink, .. } => (ink.w * 3.0 / std::f64::consts::TAU).max(fonts::EM * 1.5),
+            _ => fonts::EM * 1.5,
+        };
+        TextPath { shape: TextShape::Circle { r }, inner: false, at: 0.0, gap: 0.0, flip: false }
+    }
+
+    /// Make the text follow `shape`: the circle itself for a round ellipse,
+    /// else the shape's sub-path nearest to the text. Text lying in a closed
+    /// shape goes inside its edge, near where it was.
+    pub fn put_text_on(&mut self, shape: &Object) -> Result<(), String> {
+        self.fix_text();
+        let Kind::Text { text, style, scale, .. } = self.kind.clone() else { return Err("not a text object".into()) };
+        let ((a0, b0), (a1, b1)) = self.bounds();
+        let middle = ((a0 + a1) / 2.0, (b0 + b1) / 2.0);
+        let curves = shape.curves();
+        let near = |c: &SubPath| c.nearest(middle).map_or(f64::MAX, |n| n.2);
+        let curve = curves.iter().filter(|c| c.segment_count() > 0).min_by(|a, b| near(a).total_cmp(&near(b))).ok_or_else(|| t!("err-text-no-line"))?;
+        let outline = curve.flatten(FLATTEN_TOLERANCE_MM);
+        let ((x0, y0), (x1, y1)) = points_bounds(outline.iter()).ok_or_else(|| t!("err-text-no-line"))?;
+        let origin = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        // Letters keep their size; a stretched text goes back to its proportions.
+        let s = scale.1;
+        let units = |p: Pt| ((p.0 - origin.0) / s, (p.1 - origin.1) / s);
+        let round = matches!(shape.kind, Kind::Ellipse) && (shape.w - shape.h).abs() < 1e-3;
+        let line = if round { TextShape::Circle { r: shape.w / 2.0 / s } } else { TextShape::Curve(curve.map(&units)) };
+        let inside = curve.closed && inside(&outline, middle);
+        let at = if !curve.closed {
+            0.5
+        } else if dist(middle, origin) < 0.15 * (x1 - x0).min(y1 - y0) {
+            // In the centre: no side is meant, so the top.
+            line.nearest(units((origin.0, y0)))
+        } else {
+            line.nearest(units(middle))
+        };
+        // On a circle, exactly at the top, bottom or side when nearly there.
+        let quarter = (at * 4.0).round() / 4.0;
+        let at = if round && (at - quarter).abs() < 5.0 / 360.0 { quarter.rem_euclid(1.0) } else { at };
+        let path = TextPath { shape: line, inner: inside, at, gap: TEXT_GAP_MM / s, flip: false };
+        let (rotation, flips) = (self.rotation, (self.flip_x, self.flip_y));
+        (self.rotation, self.flip_x, self.flip_y) = (0.0, false, false);
+        let result = self.relayout(&text, style, (s, s), Some(path), origin);
+        if result.is_err() {
+            (self.rotation, (self.flip_x, self.flip_y)) = (rotation, flips);
+        }
+        result
+    }
+
+    /// The curve a text follows, on the bed.
+    pub fn text_guide(&self) -> Option<Vec<Pt>> {
+        let Kind::Text { path: Some(p), .. } = &self.kind else { return None };
+        Some(p.shape.points().into_iter().map(|q| self.layout_point(q)).collect())
     }
 
     /// Text from version 1 files has no layout box or scale; work them out
@@ -382,6 +506,14 @@ fn fill_template(template: &[usize], container: usize, len: usize) -> Vec<usize>
     t.sort_unstable();
     t.dedup();
     t
+}
+
+/// Whether a closed outline surrounds `p`.
+fn inside(outline: &[Pt], p: Pt) -> bool {
+    outline.windows(2).fold(false, |odd, w| {
+        let (a, b) = (w[0], w[1]);
+        if (a.1 <= p.1) != (b.1 <= p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) { !odd } else { odd }
+    })
 }
 
 fn points_bounds<'a>(pts: impl Iterator<Item = &'a Pt>) -> Option<Bounds> {
@@ -1625,6 +1757,84 @@ mod tests {
         let json = serde_json::to_string(&d).unwrap();
         let back: Design = serde_json::from_str(&json).unwrap();
         assert!(back.objects[0].locked && !back.objects[copies[0]].locked);
+    }
+
+    fn text_at(s: &str, x: f64, y: f64) -> Object {
+        let mut o = Object::text(s, TextStyle::default(), (0.0, 0.0), 10.0, [224, 49, 49]).unwrap();
+        (o.x, o.y) = (x - o.w / 2.0, y - o.h / 2.0);
+        o
+    }
+
+    /// Nearest and farthest point of an object from `c`.
+    fn reach(o: &Object, c: Pt) -> (f64, f64) {
+        o.outline().concat().iter().fold((f64::MAX, 0.0), |(a, b), &p| (a.min(dist(p, c)), b.max(dist(p, c))))
+    }
+
+    #[test]
+    fn a_name_goes_inside_a_circle_and_stays_there_while_typing() {
+        let ring = Object::new(Kind::Ellipse, (50.0, 50.0, 100.0, 100.0), [0, 0, 0]);
+        let c = (100.0, 100.0);
+        // Lying near the bottom of the circle, so that's where it goes.
+        // A little off the middle: it snaps to the bottom.
+        let mut o = text_at("Jenny", 101.0, 130.0);
+        o.put_text_on(&ring).unwrap();
+        assert!(matches!(&o.kind, Kind::Text { path: Some(p), .. } if p.at == 0.5 && p.inner));
+        let ((x0, y0), (x1, _)) = o.bounds();
+        assert!((x0 + x1 - 200.0).abs() < 2.0 && y0 > 120.0, "at the bottom, in the middle");
+        assert!((reach(&o, c).1 - 48.0).abs() < 0.3, "2 mm from the line: {:?}", reach(&o, c));
+        o.set_text("Jenny und Lea", TextStyle::default()).unwrap();
+        assert!((reach(&o, c).1 - 48.0).abs() < 0.3);
+        // Larger letters: still the same circle.
+        o.set_text_size(14.0).unwrap();
+        assert!((reach(&o, c).1 - 48.0).abs() < 0.5, "{:?}", reach(&o, c));
+        let Kind::Text { path: Some(p), scale, .. } = &o.kind else { panic!() };
+        let TextShape::Circle { r } = p.shape else { panic!("a circle stays one") };
+        assert!((r * scale.1 - 50.0).abs() < 1e-6 && (scale.1 * fonts::EM - 14.0).abs() < 1e-9);
+        // Outside it goes when it lay outside.
+        let mut o = text_at("Jenny", 100.0, 20.0);
+        o.put_text_on(&ring).unwrap();
+        assert!((reach(&o, c).0 - 52.0).abs() < 0.3 && o.bounds().1.1 < 60.0);
+    }
+
+    #[test]
+    fn text_follows_a_drawn_line() {
+        // A wave, and rotated text that goes onto it.
+        let wave = SubPath { nodes: vec![
+            crate::bezier::Node { p: (0.0, 100.0), c_in: None, c_out: Some((30.0, 60.0)), smooth: false },
+            crate::bezier::Node { p: (120.0, 100.0), c_in: Some((90.0, 140.0)), c_out: None, smooth: false },
+        ], closed: false };
+        let line = Object::path(vec![wave.clone()], [0, 0, 0]);
+        let mut o = text_at("Willkommen", 60.0, 50.0);
+        o.rotation = 40.0;
+        o.put_text_on(&line).unwrap();
+        let guide = o.text_guide().unwrap();
+        assert!(dist(guide[0], (0.0, 100.0)) < 1e-6 && dist(guide[guide.len() - 1], (120.0, 100.0)) < 1e-6, "the curve stays in place");
+        // Above the line and clear of it, all along.
+        for p in o.outline().concat() {
+            let d = wave.nearest(p).unwrap().2;
+            assert!(d > 1.0 && d < 14.0, "{p:?} {d}");
+        }
+    }
+
+    #[test]
+    fn bending_straightening_and_saving_curved_text() {
+        // Equally tall letters, so the middle one is the highest once bent.
+        let mut o = text_at("HHHHHHHHH", 100.0, 100.0);
+        let (w, h) = (o.w, o.h);
+        let circle = o.first_circle();
+        o.set_text_path(Some(circle)).unwrap();
+        let ((x0, y0), (x1, _)) = o.bounds();
+        assert!((x0 + x1 - 200.0).abs() < 2.0 && (y0 - (100.0 - h / 2.0)).abs() < 1.5, "bends where it is");
+        assert!(o.h > h * 1.3);
+        // The curve comes back from a project.
+        let json = serde_json::to_string(&o).unwrap();
+        assert_eq!(serde_json::from_str::<Object>(&json).unwrap(), o);
+        // Too small a circle is refused and changes nothing.
+        let before = o.clone();
+        assert!(o.set_text_path(Some(TextPath { shape: TextShape::Circle { r: 50.0 }, inner: true, at: 0.0, gap: 0.0, flip: false })).is_err());
+        assert_eq!(o, before);
+        o.set_text_path(None).unwrap();
+        assert!((o.w - w).abs() < 1e-6 && (o.h - h).abs() < 1e-6);
     }
 
     #[test]

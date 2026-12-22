@@ -184,6 +184,11 @@ Fokus keeps its settings and your material library here:
 - Arrow keys nudge the selection by 1 mm (Shift: 10 mm).
 - **Lock** an object (the lock in the bar at the top, or right-click → *Lock*) so it can't be
   picked, moved or deleted by accident, like the outline of your board. Right-click it to unlock.
+- **Text on a circle or curve:** select a text together with a circle, a line drawn with the pen or
+  any other shape, and choose *Put text on shape* in the bar at the top or in the right-click menu
+  (with a locked shape: select the text, right-click the shape). Text lying in a shape goes inside
+  its edge. The button with the A on an arc has the settings: a circle of any diameter without a
+  shape, inside or outside, position, distance. The text can still be edited.
 - **Fill a shape with copies:** select what to copy (a star, or a group), then right-click the
   locked board → *Fill shape with selection…*. Fokus places as many copies as fit, with the spacing
   you choose, around whatever already lies in the board. Allow turning and it finds the angles
