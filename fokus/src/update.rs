@@ -300,17 +300,17 @@ fn replace_running(file: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::rename(&new, file).map_err(err)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn unzip_exe(data: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).map_err(|e| e.to_string())?;
-    let name = zip.file_names().find(|n| n.ends_with("/fokus.exe")).map(str::to_string).ok_or("no fokus.exe in the update")?;
+    let name = zip.file_names().flatten().find(|n| n.ends_with("/fokus.exe")).map(|n| n.into_owned()).ok_or("no fokus.exe in the update")?;
     let mut out = Vec::new();
     zip.by_name(&name).map_err(|e| e.to_string())?.read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, test)))]
 fn unzip_exe(_: &[u8]) -> Result<Vec<u8>, String> {
     unreachable!("zip updates are for Windows")
 }
@@ -417,5 +417,22 @@ mod tests {
         replace_running(&file, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only Windows updates from a zip, but every system checks that it works.
+    #[test]
+    fn the_program_is_found_in_a_zip() {
+        use std::io::Write;
+        let zipped = |name: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, data) in [("Fokus/README.txt", &b"read me"[..]), (name, &[7u8; 5000])] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        assert_eq!(unzip_exe(&zipped("Fokus/fokus.exe")).unwrap(), [7u8; 5000]);
+        assert!(unzip_exe(&zipped("Fokus/other.exe")).is_err());
+        assert!(unzip_exe(b"not a zip").is_err());
     }
 }
